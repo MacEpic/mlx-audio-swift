@@ -15,6 +15,47 @@ public struct PocketTTSState {
     public var flowCache: [KVCacheSimple]
 }
 
+/// Audio generated within one PocketTTS text chunk, with sample-based timing metadata.
+///
+/// The text timing is sentence/chunk-level metadata derived from PocketTTS' own
+/// text splitting and emitted sample counts. It is not word-level alignment.
+public struct PocketTTSAudioChunk: Sendable {
+    public let audio: MLXArray
+    public let textChunkIndex: Int
+    public let textChunk: String
+    public let sampleStart: Int
+    public let sampleCount: Int
+    public let sampleRate: Int
+    public let generationStepStart: Int
+    public let generationStepCount: Int
+
+    public init(
+        audio: MLXArray,
+        textChunkIndex: Int,
+        textChunk: String,
+        sampleStart: Int,
+        sampleCount: Int,
+        sampleRate: Int,
+        generationStepStart: Int,
+        generationStepCount: Int
+    ) {
+        self.audio = audio
+        self.textChunkIndex = textChunkIndex
+        self.textChunk = textChunk
+        self.sampleStart = sampleStart
+        self.sampleCount = sampleCount
+        self.sampleRate = sampleRate
+        self.generationStepStart = generationStepStart
+        self.generationStepCount = generationStepCount
+    }
+}
+
+private struct PocketTTSChunkContext: Sendable {
+    let textChunkIndex: Int
+    let textChunk: String
+    let generationStep: Int
+}
+
 public final class PocketTTSModel: Module, SpeechGenerationModel, @unchecked Sendable {
     public let config: PocketTTSModelConfig
     private let modelFolder: URL
@@ -217,7 +258,7 @@ public final class PocketTTSModel: Module, SpeechGenerationModel, @unchecked Sen
             text: text,
             framesAfterEos: framesAfterEos,
             maxFrames: maxFrames,
-            onAudioChunk: { outputs.append($0) }
+            onAudioChunk: { audioChunk, _ in outputs.append(audioChunk) }
         )
         return outputs
     }
@@ -227,14 +268,14 @@ public final class PocketTTSModel: Module, SpeechGenerationModel, @unchecked Sen
         text: String,
         framesAfterEos: Int?,
         maxFrames: Int?,
-        onAudioChunk: (MLXArray) throws -> Void
+        onAudioChunk: (MLXArray, PocketTTSChunkContext) throws -> Void
     ) throws {
         guard var state else {
             throw NSError(domain: "PocketTTSModel", code: 3, userInfo: [NSLocalizedDescriptionKey: "Missing generation state"])
         }
         let promptNumFrames = getFlowCacheNumFrames(state)
         let chunks = try PocketTTSTextUtils.splitIntoBestSentences(flow_lm.conditioner.tokenizer, text)
-        for chunk in chunks {
+        for (textChunkIndex, chunk) in chunks.enumerated() {
             try Task.checkCancellation()
             sliceFlowCache(&state, to: promptNumFrames)
             let (_, guess) = try PocketTTSTextUtils.prepareTextPrompt(chunk)
@@ -242,6 +283,8 @@ public final class PocketTTSModel: Module, SpeechGenerationModel, @unchecked Sen
             try generateAudioStreamShortText(
                 state: &state,
                 text: chunk,
+                textChunkIndex: textChunkIndex,
+                textChunk: chunk,
                 framesAfterEos: frames,
                 maxFrames: maxFrames,
                 onAudioChunk: onAudioChunk
@@ -259,9 +302,11 @@ public final class PocketTTSModel: Module, SpeechGenerationModel, @unchecked Sen
         try generateAudioStreamShortText(
             state: &state,
             text: text,
+            textChunkIndex: 0,
+            textChunk: text,
             framesAfterEos: framesAfterEos,
             maxFrames: maxFrames,
-            onAudioChunk: { outputs.append($0) }
+            onAudioChunk: { audioChunk, _ in outputs.append(audioChunk) }
         )
         return outputs
     }
@@ -269,9 +314,11 @@ public final class PocketTTSModel: Module, SpeechGenerationModel, @unchecked Sen
     private func generateAudioStreamShortText(
         state: inout PocketTTSState,
         text: String,
+        textChunkIndex: Int,
+        textChunk: String,
         framesAfterEos: Int,
         maxFrames: Int?,
-        onAudioChunk: (MLXArray) throws -> Void
+        onAudioChunk: (MLXArray, PocketTTSChunkContext) throws -> Void
     ) throws {
         mimi.resetState()
 
@@ -302,7 +349,14 @@ public final class PocketTTSModel: Module, SpeechGenerationModel, @unchecked Sen
             let quantized = mimi.quantizer(decodingInput.transposed(0, 2, 1))
             let audioChunk = mimi.decodeStep(quantized)
             let squeezedChunk = audioChunk.squeezed()
-            try onAudioChunk(squeezedChunk)
+            try onAudioChunk(
+                squeezedChunk,
+                PocketTTSChunkContext(
+                    textChunkIndex: textChunkIndex,
+                    textChunk: textChunk,
+                    generationStep: step
+                )
+            )
             backboneInput = nextLatent
         }
 
@@ -398,6 +452,7 @@ public final class PocketTTSModel: Module, SpeechGenerationModel, @unchecked Sen
                 let chunkFrameCount = max(1, Int((max(streamingInterval, 0) * self.mimi.frameRate).rounded(.up)))
                 var pendingChunks: [MLXArray] = []
                 var pendingFrameCount = 0
+                var pendingTextChunkIndex: Int?
 
                 func yieldPendingChunks() throws {
                     guard pendingChunks.isEmpty == false else {
@@ -407,9 +462,11 @@ public final class PocketTTSModel: Module, SpeechGenerationModel, @unchecked Sen
                     try Task.checkCancellation()
                     let audio = pendingChunks.count == 1 ? pendingChunks[0] : concatenated(pendingChunks, axis: 0)
                     eval(audio)
+                    try Task.checkCancellation()
                     continuation.yield(.audio(audio))
                     pendingChunks.removeAll(keepingCapacity: true)
                     pendingFrameCount = 0
+                    pendingTextChunkIndex = nil
                 }
 
                 try self.generateAudioStream(
@@ -417,9 +474,133 @@ public final class PocketTTSModel: Module, SpeechGenerationModel, @unchecked Sen
                     text: text,
                     framesAfterEos: nil,
                     maxFrames: generationParameters.maxTokens,
-                    onAudioChunk: { audioChunk in
+                    onAudioChunk: { audioChunk, context in
+                        if
+                            let pendingTextChunkIndex,
+                            pendingTextChunkIndex != context.textChunkIndex
+                        {
+                            try yieldPendingChunks()
+                        }
+                        if pendingChunks.isEmpty {
+                            pendingTextChunkIndex = context.textChunkIndex
+                        }
                         pendingChunks.append(audioChunk)
                         pendingFrameCount += 1
+                        if pendingFrameCount >= chunkFrameCount {
+                            try yieldPendingChunks()
+                        }
+                    }
+                )
+
+                try yieldPendingChunks()
+                continuation.finish()
+            } catch {
+                continuation.finish(throwing: error)
+            }
+        }
+        continuation.onTermination = { @Sendable _ in task.cancel() }
+
+        return stream
+    }
+
+    public func generatePocketTTSChunkStream(
+        text: String,
+        voice: String?,
+        refAudio: MLXArray?,
+        refText: String?,
+        language: String?,
+        generationParameters: GenerateParameters,
+        streamingInterval: Double
+    ) -> AsyncThrowingStream<PocketTTSAudioChunk, Error> {
+        let (stream, continuation) = AsyncThrowingStream<PocketTTSAudioChunk, Error>.makeStream()
+
+        let task = Task { @Sendable [weak self] in
+            guard let self else { return }
+            do {
+                _ = refText
+                _ = language
+
+                let prompt = try await self.resolveAudioPrompt(voice: voice, refAudio: refAudio)
+                let state = self.getStateForAudioPrompt(prompt)
+
+                let prevTemp = self.temp
+                let prevLsd = self.lsd_decode_steps
+                let prevNoise = self.noise_clamp
+                let prevEos = self.eos_threshold
+
+                self.temp = generationParameters.temperature
+
+                defer {
+                    self.temp = prevTemp
+                    self.lsd_decode_steps = prevLsd
+                    self.noise_clamp = prevNoise
+                    self.eos_threshold = prevEos
+                }
+
+                let chunkFrameCount = max(1, Int((max(streamingInterval, 0) * self.mimi.frameRate).rounded(.up)))
+                var nextSampleStart = 0
+                var pendingChunks: [MLXArray] = []
+                var pendingFrameCount = 0
+                var pendingTextChunkIndex: Int?
+                var pendingTextChunk = ""
+                var pendingGenerationStepStart: Int?
+                var pendingGenerationStepCount = 0
+
+                func yieldPendingChunks() throws {
+                    guard pendingChunks.isEmpty == false else {
+                        return
+                    }
+
+                    try Task.checkCancellation()
+                    let audio = pendingChunks.count == 1 ? pendingChunks[0] : concatenated(pendingChunks, axis: 0)
+                    eval(audio)
+                    try Task.checkCancellation()
+
+                    let sampleCount = audio.pocketTTSSampleCount
+                    let chunk = PocketTTSAudioChunk(
+                        audio: audio,
+                        textChunkIndex: pendingTextChunkIndex ?? 0,
+                        textChunk: pendingTextChunk,
+                        sampleStart: nextSampleStart,
+                        sampleCount: sampleCount,
+                        sampleRate: self.sampleRate,
+                        generationStepStart: pendingGenerationStepStart ?? 0,
+                        generationStepCount: pendingGenerationStepCount
+                    )
+                    continuation.yield(chunk)
+
+                    nextSampleStart += sampleCount
+                    pendingChunks.removeAll(keepingCapacity: true)
+                    pendingFrameCount = 0
+                    pendingTextChunkIndex = nil
+                    pendingTextChunk = ""
+                    pendingGenerationStepStart = nil
+                    pendingGenerationStepCount = 0
+                }
+
+                try self.generateAudioStream(
+                    state: state,
+                    text: text,
+                    framesAfterEos: nil,
+                    maxFrames: generationParameters.maxTokens,
+                    onAudioChunk: { audioChunk, context in
+                        if
+                            let pendingTextChunkIndex,
+                            pendingTextChunkIndex != context.textChunkIndex
+                        {
+                            try yieldPendingChunks()
+                        }
+
+                        if pendingChunks.isEmpty {
+                            pendingTextChunkIndex = context.textChunkIndex
+                            pendingTextChunk = context.textChunk
+                            pendingGenerationStepStart = context.generationStep
+                        }
+
+                        pendingChunks.append(audioChunk)
+                        pendingFrameCount += 1
+                        pendingGenerationStepCount += 1
+
                         if pendingFrameCount >= chunkFrameCount {
                             try yieldPendingChunks()
                         }
@@ -470,6 +651,13 @@ public final class PocketTTSModel: Module, SpeechGenerationModel, @unchecked Sen
 
         eval(model)
         return model
+    }
+}
+
+private extension MLXArray {
+    var pocketTTSSampleCount: Int {
+        guard shape.isEmpty == false else { return 1 }
+        return shape.reduce(1, *)
     }
 }
 

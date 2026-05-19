@@ -9,6 +9,7 @@ import MLXLMCommon
 enum AppError: Error, LocalizedError, CustomStringConvertible {
     case invalidRepositoryID(String)
     case unsupportedModelType(String?)
+    case unsupportedPocketTTSChunkStream(String)
     case invalidGeneratedAudioShape([Int])
     case mismatchedAudioChannelCount(Int, Int)
     case failedToCreateAudioBuffer
@@ -24,6 +25,8 @@ enum AppError: Error, LocalizedError, CustomStringConvertible {
             "Invalid repository ID: \(model)"
         case .unsupportedModelType(let modelType):
             "Unsupported model type: \(String(describing: modelType))"
+        case .unsupportedPocketTTSChunkStream(let model):
+            "PocketTTS chunk metadata streaming is only supported by PocketTTSModel, not \(model)"
         case .invalidGeneratedAudioShape(let shape):
             "Invalid generated audio shape: \(shape)"
         case .mismatchedAudioChannelCount(let expected, let actual):
@@ -55,6 +58,7 @@ enum App {
                 topP: args.topP,
                 timestamps: args.timestamps,
                 benchmark: args.benchmark,
+                pocketTTSChunks: args.pocketTTSChunks,
                 rawIPA: args.rawIPA,
                 language: args.language
             )
@@ -77,6 +81,7 @@ enum App {
         topP: Float?,
         timestamps: Bool,
         benchmark: Bool,
+        pocketTTSChunks: Bool,
         rawIPA: Bool = false,
         language: String? = nil,
         hfToken: String? = nil
@@ -125,7 +130,46 @@ enum App {
 
         let audioFrames: PCMFrames
         var benchmarkMetrics: BenchmarkMetrics?
-        if benchmark {
+        if pocketTTSChunks {
+            guard let pocketTTSModel = loadedModel as? PocketTTSModel else {
+                throw AppError.unsupportedPocketTTSChunkStream(model)
+            }
+
+            let stream = pocketTTSModel.generatePocketTTSChunkStream(
+                text: text,
+                voice: voice,
+                refAudio: refAudio,
+                refText: refText,
+                language: language,
+                generationParameters: generationParameters,
+                streamingInterval: 0.32
+            )
+
+            var collectedAudio = PCMFrames()
+            var expectedSampleStart = 0
+            var chunkCount = 0
+
+            print("PocketTTS chunks:")
+            for try await chunk in stream {
+                let chunkFrames = try PCMFrames(audio: chunk.audio)
+                guard chunkFrames.frameCount > 0 else { continue }
+
+                if chunk.sampleStart != expectedSampleStart {
+                    print("  warning: expected sampleStart \(expectedSampleStart), got \(chunk.sampleStart)")
+                }
+
+                print(
+                    "  chunk \(chunkCount): textChunkIndex=\(chunk.textChunkIndex) sampleStart=\(chunk.sampleStart) sampleCount=\(chunk.sampleCount) sampleRate=\(chunk.sampleRate) generationStepStart=\(chunk.generationStepStart) generationStepCount=\(chunk.generationStepCount) text=\"\(chunk.textChunk)\""
+                )
+
+                try collectedAudio.append(chunkFrames)
+                expectedSampleStart = chunk.sampleStart + chunk.sampleCount
+                chunkCount += 1
+            }
+
+            audioFrames = collectedAudio
+            print("PocketTTS chunk count: \(chunkCount)")
+        } else if benchmark {
             let sampleRate = Double(loadedModel.sampleRate)
             let stream = loadedModel.generateStream(
                 text: text,
@@ -428,6 +472,7 @@ struct CLI {
     let topP: Float?
     let timestamps: Bool
     let benchmark: Bool
+    let pocketTTSChunks: Bool
     let rawIPA: Bool
     let language: String?
 
@@ -443,6 +488,7 @@ struct CLI {
         var topP: Float? = nil
         var timestamps = false
         var benchmark = false
+        var pocketTTSChunks = false
         var rawIPA = false
         var language: String? = nil
 
@@ -483,6 +529,8 @@ struct CLI {
                 timestamps = true
             case "--benchmark":
                 benchmark = true
+            case "--pockettts-chunks":
+                pocketTTSChunks = true
             case "--raw-ipa":
                 rawIPA = true
             case "--language", "-l":
@@ -516,6 +564,7 @@ struct CLI {
             topP: topP,
             timestamps: timestamps,
             benchmark: benchmark,
+            pocketTTSChunks: pocketTTSChunks,
             rawIPA: rawIPA,
             language: language
         )
@@ -525,7 +574,7 @@ struct CLI {
         let exe = (CommandLine.arguments.first as NSString?)?.lastPathComponent ?? "marvis-tts-cli"
         print("""
         Usage:
-          \(exe) --text "Hello world" [--voice conversational_b] [--model <hf-repo>] [--output <path>] [--ref_audio <path>] [--ref_text <string>] [--max_tokens <int>] [--temperature <float>] [--top_p <float>] [--timestamps] [--benchmark]
+          \(exe) --text "Hello world" [--voice conversational_b] [--model <hf-repo>] [--output <path>] [--ref_audio <path>] [--ref_text <string>] [--max_tokens <int>] [--temperature <float>] [--top_p <float>] [--timestamps] [--benchmark] [--pockettts-chunks]
 
         Options:
           -t, --text <string>           Text to synthesize (required if not passed as trailing arg)
@@ -539,6 +588,7 @@ struct CLI {
               --top_p <float>          Top-p sampling (overrides model default)
               --timestamps             Emit word timestamps using mlx-community/Qwen3-ForcedAligner-0.6B-4bit
               --benchmark              Run streaming benchmark and log TTFB/RTF metrics
+              --pockettts-chunks       Stream PocketTTS audio and print sentence/chunk metadata
               --raw-ipa                Skip text processing, pass IPA phonemes directly
           -l, --language <code>       Language code (e.g., es, fr, it, pt). Auto-detected from voice prefix if omitted
           -h, --help                    Show this help

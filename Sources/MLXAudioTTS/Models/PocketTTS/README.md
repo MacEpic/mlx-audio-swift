@@ -33,3 +33,33 @@ let audio = try await model.generate(
     generationParameters: GenerateParameters()
 )
 ```
+
+## Chunk Metadata Stream
+
+PocketTTS can also stream generated audio with sentence/chunk metadata:
+
+```swift
+let stream = model.generatePocketTTSChunkStream(
+    text: "Hello world. This is streamed by PocketTTS.",
+    voice: "alba",
+    refAudio: nil,
+    refText: nil,
+    language: nil,
+    generationParameters: GenerateParameters(),
+    streamingInterval: 0.32
+)
+
+for try await chunk in stream {
+    print(
+        chunk.textChunkIndex,
+        chunk.textChunk,
+        chunk.sampleStart,
+        chunk.sampleCount
+    )
+}
+```
+
+`PocketTTSAudioChunk` reports sample offsets and sample counts derived from the
+audio emitted by the model. The metadata follows PocketTTS' internal text chunks
+and is useful for sentence or chunk-level playback timelines. It is not exact
+word timing or forced alignment metadata.
