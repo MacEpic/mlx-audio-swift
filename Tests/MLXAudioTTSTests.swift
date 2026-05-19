@@ -71,6 +71,107 @@ private struct MossFakeTokenizer: MossTextTokenizing {
     }
 }
 
+private final class PocketFakeTokenizer: PocketTTSTextTokenizing {
+    private let space = 260
+    private let period = 263
+    private let comma = 262
+    private let semicolon = 1230
+    private let colon = 3244
+    private let exclamation = 682
+    private let ellipsis = 799
+    private let question = 292
+    private var nextID = 10_000
+    private var tokenIDs: [String: Int] = [:]
+    private var tokenValues: [Int: String] = [:]
+
+    func encode(_ text: String) -> [Int] {
+        if text == ".!...?" {
+            return [space, period, exclamation, ellipsis, question]
+        }
+        if text == ",;:" {
+            return [space, comma, semicolon, colon]
+        }
+
+        var tokens: [Int] = []
+        var currentWord = ""
+        func flushWord() {
+            guard currentWord.isEmpty == false else { return }
+            tokens.append(space)
+            tokens.append(tokenID(for: currentWord))
+            currentWord = ""
+        }
+
+        for character in text {
+            switch character {
+            case " ", "\n", "\r", "\t":
+                flushWord()
+            case ".":
+                flushWord()
+                tokens.append(period)
+            case ",":
+                flushWord()
+                tokens.append(comma)
+            case ";":
+                flushWord()
+                tokens.append(semicolon)
+            case ":":
+                flushWord()
+                tokens.append(colon)
+            case "!":
+                flushWord()
+                tokens.append(exclamation)
+            case "?":
+                flushWord()
+                tokens.append(question)
+            default:
+                currentWord.append(character)
+            }
+        }
+        flushWord()
+        return tokens
+    }
+
+    func decode(_ ids: [Int]) -> String {
+        var result = ""
+        for id in ids {
+            switch id {
+            case space:
+                if result.isEmpty == false, result.last?.isWhitespace == false {
+                    result.append(" ")
+                }
+            case period:
+                result.append(".")
+            case comma:
+                result.append(",")
+            case semicolon:
+                result.append(";")
+            case colon:
+                result.append(":")
+            case exclamation:
+                result.append("!")
+            case ellipsis:
+                result.append("...")
+            case question:
+                result.append("?")
+            default:
+                result.append(tokenValues[id] ?? "")
+            }
+        }
+        return result
+    }
+
+    private func tokenID(for token: String) -> Int {
+        if let id = tokenIDs[token] {
+            return id
+        }
+        let id = nextID
+        nextID += 1
+        tokenIDs[token] = id
+        tokenValues[id] = token
+        return id
+    }
+}
+
 private func makeTinyMossConfig(nVQ: Int = 2) throws -> MossTTSNanoConfig {
     try MossTTSNanoConfig(
         gpt2Config: MossGPT2Config(
@@ -92,6 +193,35 @@ private func makeTinyMossConfig(nVQ: Int = 2) throws -> MossTTSNanoConfig {
         hiddenSize: 16,
         vocabSize: 128
     )
+}
+
+@Suite("PocketTTS Text Utils Tests")
+struct PocketTTSTextUtilsTests {
+    @Test func sentenceBoundariesIgnoreSentencePieceWhitespaceMarker() throws {
+        let tokenizer = PocketFakeTokenizer()
+
+        let chunks = try PocketTTSTextUtils.splitIntoBestSentences(
+            tokenizer,
+            "alpha beta gamma. delta epsilon.",
+            maxTokens: 50
+        )
+
+        #expect(chunks == ["Alpha beta gamma. delta epsilon."])
+    }
+
+    @Test func oversizedSentenceFallsBackToCommaBoundaries() throws {
+        let tokenizer = PocketFakeTokenizer()
+        let chunks = try PocketTTSTextUtils.splitIntoBestSentences(
+            tokenizer,
+            "alpha beta gamma delta epsilon zeta, eta theta iota kappa lambda mu, nu xi omicron pi rho sigma.",
+            maxTokens: 14
+        )
+
+        #expect(chunks.count == 3)
+        #expect(chunks[0] == "Alpha beta gamma delta epsilon zeta,")
+        #expect(chunks[1] == "eta theta iota kappa lambda mu,")
+        #expect(chunks[2] == "nu xi omicron pi rho sigma.")
+    }
 }
 
 @Suite("MOSS TTS Nano Tests")
