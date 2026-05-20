@@ -268,13 +268,18 @@ public final class PocketTTSModel: Module, SpeechGenerationModel, @unchecked Sen
         text: String,
         framesAfterEos: Int?,
         maxFrames: Int?,
+        chunkingStrategy: PocketTTSTextChunkingStrategy = .bestEffort(maxTokens: 50),
         onAudioChunk: (MLXArray, PocketTTSChunkContext) throws -> Void
     ) throws {
         guard var state else {
             throw NSError(domain: "PocketTTSModel", code: 3, userInfo: [NSLocalizedDescriptionKey: "Missing generation state"])
         }
         let promptNumFrames = getFlowCacheNumFrames(state)
-        let chunks = try PocketTTSTextUtils.splitIntoBestSentences(flow_lm.conditioner.tokenizer, text)
+        let chunks = try PocketTTSTextUtils.splitTextChunks(
+            flow_lm.conditioner.tokenizer,
+            text,
+            strategy: chunkingStrategy
+        )
         for (textChunkIndex, chunk) in chunks.enumerated() {
             try Task.checkCancellation()
             sliceFlowCache(&state, to: promptNumFrames)
@@ -510,7 +515,8 @@ public final class PocketTTSModel: Module, SpeechGenerationModel, @unchecked Sen
         refText: String?,
         language: String?,
         generationParameters: GenerateParameters,
-        streamingInterval: Double
+        streamingInterval: Double,
+        chunkingStrategy: PocketTTSTextChunkingStrategy = .bestEffort(maxTokens: 50)
     ) -> AsyncThrowingStream<PocketTTSAudioChunk, Error> {
         let (stream, continuation) = AsyncThrowingStream<PocketTTSAudioChunk, Error>.makeStream()
 
@@ -583,6 +589,7 @@ public final class PocketTTSModel: Module, SpeechGenerationModel, @unchecked Sen
                     text: text,
                     framesAfterEos: nil,
                     maxFrames: generationParameters.maxTokens,
+                    chunkingStrategy: chunkingStrategy,
                     onAudioChunk: { audioChunk, context in
                         if
                             let pendingTextChunkIndex,

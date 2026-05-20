@@ -209,18 +209,54 @@ struct PocketTTSTextUtilsTests {
         #expect(chunks == ["Alpha beta gamma. delta epsilon."])
     }
 
+    @Test func sentenceChunkingKeepsAdjacentShortSentencesSeparate() throws {
+        let tokenizer = PocketFakeTokenizer()
+
+        let chunks = try PocketTTSTextUtils.splitTextChunks(
+            tokenizer: tokenizer,
+            textToGenerate: "alpha beta. gamma delta.",
+            strategy: .sentence(maxTokens: 50)
+        )
+
+        #expect(chunks == ["Alpha beta.", "gamma delta."])
+    }
+
+    @Test func bestEffortChunkingKeepsCombiningAdjacentShortSentences() throws {
+        let tokenizer = PocketFakeTokenizer()
+
+        let chunks = try PocketTTSTextUtils.splitTextChunks(
+            tokenizer: tokenizer,
+            textToGenerate: "alpha beta. gamma delta.",
+            strategy: .bestEffort(maxTokens: 50)
+        )
+
+        #expect(chunks == ["Alpha beta. gamma delta."])
+    }
+
     @Test func oversizedSentenceFallsBackToCommaBoundaries() throws {
         let tokenizer = PocketFakeTokenizer()
-        let chunks = try PocketTTSTextUtils.splitIntoBestSentences(
-            tokenizer,
-            "alpha beta gamma delta epsilon zeta, eta theta iota kappa lambda mu, nu xi omicron pi rho sigma.",
-            maxTokens: 14
+        let chunks = try PocketTTSTextUtils.splitTextChunks(
+            tokenizer: tokenizer,
+            textToGenerate: "alpha beta gamma delta epsilon zeta, eta theta iota kappa lambda mu, nu xi omicron pi rho sigma.",
+            strategy: .sentence(maxTokens: 14)
         )
 
         #expect(chunks.count == 3)
         #expect(chunks[0] == "Alpha beta gamma delta epsilon zeta,")
         #expect(chunks[1] == "eta theta iota kappa lambda mu,")
         #expect(chunks[2] == "nu xi omicron pi rho sigma.")
+    }
+
+    @Test func oversizedSentenceWithoutClausePunctuationFallsBackToTokenWindows() throws {
+        let tokenizer = PocketFakeTokenizer()
+        let chunks = try PocketTTSTextUtils.splitTextChunks(
+            tokenizer: tokenizer,
+            textToGenerate: "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu",
+            strategy: .sentence(maxTokens: 10)
+        )
+
+        #expect(chunks.count > 1)
+        #expect(chunks.allSatisfy { tokenizer.encode($0).count <= 10 })
     }
 }
 

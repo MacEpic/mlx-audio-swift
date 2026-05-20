@@ -7,6 +7,18 @@ protocol PocketTTSTextTokenizing {
 
 extension PocketTTSSentencePieceTokenizer: PocketTTSTextTokenizing {}
 
+public enum PocketTTSTextChunkingStrategy: Equatable, Sendable {
+    case bestEffort(maxTokens: Int)
+    case sentence(maxTokens: Int)
+
+    var maxTokens: Int {
+        switch self {
+        case .bestEffort(let maxTokens), .sentence(let maxTokens):
+            max(1, maxTokens)
+        }
+    }
+}
+
 public enum PocketTTSTextUtils {
     public static func prepareTextPrompt(_ text: String) throws -> (String, Int) {
         var t = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -36,7 +48,23 @@ public enum PocketTTSTextUtils {
         _ tokenizer: PocketTTSSentencePieceTokenizer,
         _ textToGenerate: String
     ) throws -> [String] {
-        try splitIntoBestSentences(tokenizer, textToGenerate, maxTokens: 50)
+        try splitTextChunks(
+            tokenizer,
+            textToGenerate,
+            strategy: .bestEffort(maxTokens: 50)
+        )
+    }
+
+    public static func splitTextChunks(
+        _ tokenizer: PocketTTSSentencePieceTokenizer,
+        _ textToGenerate: String,
+        strategy: PocketTTSTextChunkingStrategy = .bestEffort(maxTokens: 50)
+    ) throws -> [String] {
+        try splitTextChunks(
+            tokenizer: tokenizer,
+            textToGenerate: textToGenerate,
+            strategy: strategy
+        )
     }
 
     static func splitIntoBestSentences(
@@ -44,6 +72,19 @@ public enum PocketTTSTextUtils {
         _ textToGenerate: String,
         maxTokens: Int
     ) throws -> [String] {
+        try splitTextChunks(
+            tokenizer: tokenizer,
+            textToGenerate: textToGenerate,
+            strategy: .bestEffort(maxTokens: maxTokens)
+        )
+    }
+
+    static func splitTextChunks(
+        tokenizer: some PocketTTSTextTokenizing,
+        textToGenerate: String,
+        strategy: PocketTTSTextChunkingStrategy = .bestEffort(maxTokens: 50)
+    ) throws -> [String] {
+        let maxTokens = strategy.maxTokens
         let (prepared, _) = try prepareTextPrompt(textToGenerate)
         let cleaned = prepared.trimmingCharacters(in: .whitespaces)
 
@@ -54,17 +95,30 @@ public enum PocketTTSTextUtils {
         let sentenceIndices = boundaryIndices(in: tokens, boundaryTokens: endTokens)
         let sentenceChunks = segments(from: tokens, boundaries: sentenceIndices, tokenizer: tokenizer)
         let fallbackTokens = boundaryTokens(from: tokenizer.encode(",;:"))
-        let refinedChunks = sentenceChunks.flatMap { count, text in
-            guard count > maxTokens else {
-                return [(count: count, text: text)]
-            }
-
-            let subTokens = tokenizer.encode(text.trimmingCharacters(in: .whitespaces))
-            let subIndices = boundaryIndices(in: subTokens, boundaryTokens: fallbackTokens)
-            let subChunks = segments(from: subTokens, boundaries: subIndices, tokenizer: tokenizer)
-            return subChunks.count > 1 ? subChunks : [(count: count, text: text)]
+        let refinedChunks = sentenceChunks.flatMap { chunk in
+            splitOversizedChunk(
+                chunk,
+                tokenizer: tokenizer,
+                fallbackTokens: fallbackTokens,
+                maxTokens: maxTokens
+            )
         }
 
+        switch strategy {
+        case .bestEffort:
+            return combineBestEffort(refinedChunks, maxTokens: maxTokens)
+        case .sentence:
+            return refinedChunks.compactMap { chunk in
+                let text = chunk.text.trimmingCharacters(in: .whitespaces)
+                return text.isEmpty ? nil : text
+            }
+        }
+    }
+
+    private static func combineBestEffort(
+        _ refinedChunks: [(count: Int, text: String)],
+        maxTokens: Int
+    ) -> [String] {
         var chunks: [String] = []
         var current = ""
         var currentCount = 0
@@ -85,6 +139,52 @@ public enum PocketTTSTextUtils {
         }
         if !current.isEmpty {
             chunks.append(current.trimmingCharacters(in: .whitespaces))
+        }
+        return chunks
+    }
+
+    private static func splitOversizedChunk(
+        _ chunk: (count: Int, text: String),
+        tokenizer: some PocketTTSTextTokenizing,
+        fallbackTokens: Set<Int>,
+        maxTokens: Int
+    ) -> [(count: Int, text: String)] {
+        guard chunk.count > maxTokens else {
+            return [chunk]
+        }
+
+        let subTokens = tokenizer.encode(chunk.text.trimmingCharacters(in: .whitespaces))
+        let subIndices = boundaryIndices(in: subTokens, boundaryTokens: fallbackTokens)
+        let subChunks = segments(from: subTokens, boundaries: subIndices, tokenizer: tokenizer)
+        let candidates = subChunks.count > 1 ? subChunks : [chunk]
+
+        return candidates.flatMap { candidate in
+            guard candidate.count > maxTokens else {
+                return [candidate]
+            }
+
+            let tokens = tokenizer.encode(candidate.text.trimmingCharacters(in: .whitespaces))
+            return tokenWindows(from: tokens, maxTokens: maxTokens, tokenizer: tokenizer)
+        }
+    }
+
+    private static func tokenWindows(
+        from tokens: [Int],
+        maxTokens: Int,
+        tokenizer: some PocketTTSTextTokenizing
+    ) -> [(count: Int, text: String)] {
+        guard tokens.isEmpty == false else { return [] }
+
+        var chunks: [(count: Int, text: String)] = []
+        var start = tokens.startIndex
+        while start < tokens.endIndex {
+            let end = min(start + maxTokens, tokens.endIndex)
+            let slice = Array(tokens[start..<end])
+            let text = tokenizer.decode(slice).trimmingCharacters(in: .whitespaces)
+            if text.isEmpty == false {
+                chunks.append((count: end - start, text: text))
+            }
+            start = end
         }
         return chunks
     }
