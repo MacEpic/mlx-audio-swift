@@ -46,7 +46,8 @@ let stream = model.generatePocketTTSChunkStream(
     refText: nil,
     language: nil,
     generationParameters: GenerateParameters(),
-    streamingInterval: 0.32
+    streamingInterval: 0.32,
+    chunkingStrategy: .sentence(maxTokens: 50)
 )
 
 for try await chunk in stream {
@@ -63,3 +64,11 @@ for try await chunk in stream {
 audio emitted by the model. The metadata follows PocketTTS' internal text chunks
 and is useful for sentence or chunk-level playback timelines. It is not exact
 word timing or forced alignment metadata.
+
+The default chunking strategy is `.bestEffort(maxTokens: 50)`, which preserves
+PocketTTS' existing behavior of combining adjacent short sentences when they fit
+within the token limit. Use `.sentence(maxTokens: 50)` when consumers need each
+metadata chunk to correspond to one sentence for sentence-level highlighting.
+Sentences that exceed the limit are split at clause punctuation when possible,
+then into bounded token windows as a final fallback. Exact sentence mode still
+does not provide word-level timestamps.

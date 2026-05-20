@@ -59,6 +59,7 @@ enum App {
                 timestamps: args.timestamps,
                 benchmark: args.benchmark,
                 pocketTTSChunks: args.pocketTTSChunks,
+                pocketTTSExactSentences: args.pocketTTSExactSentences,
                 rawIPA: args.rawIPA,
                 language: args.language
             )
@@ -82,6 +83,7 @@ enum App {
         timestamps: Bool,
         benchmark: Bool,
         pocketTTSChunks: Bool,
+        pocketTTSExactSentences: Bool,
         rawIPA: Bool = false,
         language: String? = nil,
         hfToken: String? = nil
@@ -134,6 +136,9 @@ enum App {
             guard let pocketTTSModel = loadedModel as? PocketTTSModel else {
                 throw AppError.unsupportedPocketTTSChunkStream(model)
             }
+            let chunkingStrategy: PocketTTSTextChunkingStrategy = pocketTTSExactSentences
+                ? .sentence(maxTokens: 50)
+                : .bestEffort(maxTokens: 50)
 
             let stream = pocketTTSModel.generatePocketTTSChunkStream(
                 text: text,
@@ -142,7 +147,8 @@ enum App {
                 refText: refText,
                 language: language,
                 generationParameters: generationParameters,
-                streamingInterval: 0.32
+                streamingInterval: 0.32,
+                chunkingStrategy: chunkingStrategy
             )
 
             var collectedAudio = PCMFrames()
@@ -473,6 +479,7 @@ struct CLI {
     let timestamps: Bool
     let benchmark: Bool
     let pocketTTSChunks: Bool
+    let pocketTTSExactSentences: Bool
     let rawIPA: Bool
     let language: String?
 
@@ -489,6 +496,7 @@ struct CLI {
         var timestamps = false
         var benchmark = false
         var pocketTTSChunks = false
+        var pocketTTSExactSentences = false
         var rawIPA = false
         var language: String? = nil
 
@@ -531,6 +539,8 @@ struct CLI {
                 benchmark = true
             case "--pockettts-chunks":
                 pocketTTSChunks = true
+            case "--pockettts-exact-sentences":
+                pocketTTSExactSentences = true
             case "--raw-ipa":
                 rawIPA = true
             case "--language", "-l":
@@ -565,6 +575,7 @@ struct CLI {
             timestamps: timestamps,
             benchmark: benchmark,
             pocketTTSChunks: pocketTTSChunks,
+            pocketTTSExactSentences: pocketTTSExactSentences,
             rawIPA: rawIPA,
             language: language
         )
@@ -574,7 +585,7 @@ struct CLI {
         let exe = (CommandLine.arguments.first as NSString?)?.lastPathComponent ?? "marvis-tts-cli"
         print("""
         Usage:
-          \(exe) --text "Hello world" [--voice conversational_b] [--model <hf-repo>] [--output <path>] [--ref_audio <path>] [--ref_text <string>] [--max_tokens <int>] [--temperature <float>] [--top_p <float>] [--timestamps] [--benchmark] [--pockettts-chunks]
+          \(exe) --text "Hello world" [--voice conversational_b] [--model <hf-repo>] [--output <path>] [--ref_audio <path>] [--ref_text <string>] [--max_tokens <int>] [--temperature <float>] [--top_p <float>] [--timestamps] [--benchmark] [--pockettts-chunks] [--pockettts-exact-sentences]
 
         Options:
           -t, --text <string>           Text to synthesize (required if not passed as trailing arg)
@@ -589,6 +600,8 @@ struct CLI {
               --timestamps             Emit word timestamps using mlx-community/Qwen3-ForcedAligner-0.6B-4bit
               --benchmark              Run streaming benchmark and log TTFB/RTF metrics
               --pockettts-chunks       Stream PocketTTS audio and print sentence/chunk metadata
+              --pockettts-exact-sentences
+                                      Use exact sentence text chunks with --pockettts-chunks
               --raw-ipa                Skip text processing, pass IPA phonemes directly
           -l, --language <code>       Language code (e.g., es, fr, it, pt). Auto-detected from voice prefix if omitted
           -h, --help                    Show this help
